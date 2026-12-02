@@ -1,0 +1,26 @@
+diff --git a/Utils.py b/Utils.py
+index 15fc84a..40093c5 100644
+--- a/Utils.py
++++ b/Utils.py
+@@ -10 +10 @@
+-import os, sys, time,torch,torchvision,pickle,trimesh,itertools,datetime,imageio,logging,joblib,importlib,argparse
++import os, sys, time,torch,torchvision,pickle,itertools,datetime,imageio,logging,importlib,argparse
+@@ -14,2 +13,0 @@ from functools import partial
+-import pandas as pd
+-import open3d as o3d
+@@ -43,0 +42 @@ def toOpen3dCloud(points,colors=None,normals=None):
++  import open3d as o3d
+diff --git a/core/extractor.py b/core/extractor.py
+index 226b462..6acd7ae 100644
+--- a/core/extractor.py
++++ b/core/extractor.py
+@@ -328 +328 @@ class Feature(nn.Module):
+-        model = timm.create_model('edgenext_small', pretrained=True, features_only=False)
++        model = timm.create_model('edgenext_small', pretrained=os.environ.get('FOUNDATION_FULL_CHECKPOINT') != '1', features_only=False)
+diff --git a/depth_anything/dpt.py b/depth_anything/dpt.py
+index 442a04a..a27e284 100644
+--- a/depth_anything/dpt.py
++++ b/depth_anything/dpt.py
+@@ -157 +157 @@ class DPT_DINOv2(nn.Module):
+-        self.pretrained = torch.hub.load('facebookresearch/dinov2', 'dinov2_{:}14'.format(encoder), pretrained=pretrained_dino)
++        self.pretrained = torch.hub.load(os.path.join(code_dir, '..', 'dinov2'), 'dinov2_{:}14'.format(encoder), source='local', pretrained=pretrained_dino)

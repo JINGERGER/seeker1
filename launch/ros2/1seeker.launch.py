@@ -105,6 +105,8 @@ def generate_launch_description():
             'time_sync': LaunchConfiguration('time_sync'),
             'imu_link': 'imu',
             'pub_rect': True,
+            'max_pending_frames': LaunchConfiguration('max_pending_frames'),
+            'profile_frames': LaunchConfiguration('profile_frames'),
             'calib_file': 'seeker_omni_depth/kalibr_cam_chain.yaml',
             'undistort_scale': LaunchConfiguration('undistort_scale'),
             'undistort_fov_scale': LaunchConfiguration('undistort_fov_scale'),
@@ -156,6 +158,10 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('max_pending_frames', default_value='2',
+                              description='Maximum pending camera groups (0 = unlimited)'),
+        DeclareLaunchArgument('profile_frames', default_value='false',
+                              description='Log host pipeline timing every 100 processed groups'),
         use_image_transport_arg,
         pub_fisheye_raw_arg,
         pub_disparity_img_arg,

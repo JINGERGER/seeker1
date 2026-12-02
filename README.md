@@ -59,6 +59,10 @@ ros2 param set /disparity_to_depth enabled true
 | `pub_disparity` | `false` | 是否发布视差消息 |
 | `pub_imu` | `false` | 是否发布 IMU 数据 |
 | `use_depth` | `false` | 是否启动时就启用深度图转换 |
+| `max_pending_frames` | `2` | 最多保留的待处理图像组数。满时淘汰最旧的一组，四路共享时间戳。`0` 恢复无上限队列。 |
+| `profile_frames` | `false` | 每处理 100 组输出一次主机端耗时采样、队列峰值和累计淘汰组数。 |
+
+图像话题按订阅处理。只订阅左路时，驱动仅为左路去畸变和编码；订阅其余镜头后会自动开始处理对应图像。
 
 **默认输出话题（最小模式）：**
 - `/fisheye_rect/{left,right,bright,bleft}/image_raw/compressed` - 去畸变 JPEG 压缩图像 ⭐
@@ -70,6 +74,78 @@ ros2 param set /disparity_to_depth enabled true
 - `/{front,right,back,left}/disparity/image_raw` - 视差图像（`pub_disparity_img:=true`）
 - `/{front,right,back,left}/depth/image_raw` - 深度图（`use_depth:=true`）
 - `/imu_data_raw` - IMU 数据（`pub_imu:=true`）
+
+## Orin 四向实时演示
+
+在 Jetson 上完成 Seeker 包构建后，原生实时模式可直接用系统 Python、ROS 2 Humble 和 RViz2 运行。神经网络模式的依赖、模型版本及适配步骤见 [Orin 部署说明](doc/orin/setup.md)。使用 Fast 四向实时点云查看每对 90° 的效果：
+
+```bash
+~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --live --fov 90
+```
+
+默认虚拟水平视场为 68°。该参数同时作用于四对双目的重映射表及点云投影内参。单路预览可在已加载工作空间环境的终端运行 `ros2 run seeker seeker-preview left`。
+
+## 在 Orin 上验证 FoundationStereo 单对深度
+
+当前集成使用原版 FoundationStereo ViT-S（11-33-40）。采集程序从同一个 `/all/compressed` 包提取 `cam2/bright` 和 `cam3/bleft`。它依据 MEI 内参和相机外参，把原始图重映射到一对水平校正的 480 × 288 虚拟相机，默认水平视场 68°。预览的 `undistort_fov_scale` 与双目实验的视场可以独立设置。
+
+本机相机使用 ROS 域 11。驱动启动时需带 `pub_fisheye_raw:=true`，一台相机只启动一个驱动。已运行时可直接在第二个终端采样：
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/ros2_ws/install/seeker/share/seeker/local_setup.bash
+export ROS_DOMAIN_ID=11
+sample_dir=~/seeker-stereo-samples/$(date +%Y%m%d-%H%M%S)
+ros2 run seeker capture_foundation_pair.py "$sample_dir"
+~/.venvs/seeker-fs/bin/python ~/ros2_ws/src/seeker1/script/run_foundation_pair.py "$sample_dir"
+```
+
+启动相机的命令为 `ros2 launch seeker 1seeker.launch.py undistort_fov_scale:=3.5 pub_fisheye_raw:=true`。采集成功后样本目录包含原始设备 JPEG、校正后的左右 PNG、投影有效掩码、内参、基线、图像时间戳及特征点的垂直偏差统计。推理阶段离线运行，使用本机 `~/FoundationStereo` 和已提取的纯张量权重。默认迭代 16 次，并在同一像对上执行预热、3 次正向计时和 1 次反向一致性检查。
+
+`foundation/depth_m.npy` 为以米为单位的左虚拟相机光轴深度，无效值为 NaN。`valid.png` 标出通过投影和左右一致性检查的像素。`metrics.json` 含覆盖率和推理耗时。`preview.jpg` 以 0.2–3 米的固定色标显示结果，超出色标的有效深度保留在数组中。
+
+一键启动器还会打开彩色点云窗口。左键拖动旋转，滚轮缩放，中键拖动平移。每组结果的 `foundation/cloud.ply` 保存通过深度检查的点，颜色取自校正后的左图。坐标单位为米，在虚拟左相机的光学坐标系中 X 向右、Y 向下、Z 向前。可用以下命令重新查看已保存的点云：
+
+```bash
+/usr/bin/python3 -s ~/ros2_ws/src/seeker1/script/foundation_cloud.py "$sample_dir/foundation/cloud.ply"
+```
+
+运行 `~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --four-pairs` 可以从同一帧计算四个相邻方向的深度。模型加载一次，以 batch size 4 各执行一次正向和反向推理。程序打开四方向预览拼图，按相机对将深度、有效掩码、点云及虚拟相机位姿保存到 `foundation_four/`。每个点云使用对应虚拟左相机的光学坐标系。`--no-open` 可用于无桌面采集，附加 `--compare` 可在相同输入上测量预热后的逐对和合批耗时（各三轮）。
+
+Fast 四路模式使用本机编译的 Fast-FoundationStereo `20-26-39` TensorRT FP16 引擎。可双击桌面「Seeker 四向深度（Fast）」，或执行：
+
+```bash
+~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --fast
+```
+
+每个同步帧用 batch size 4 正向推理一次，再反向推理一次。输入为 480 × 288，迭代 4 次，最大视差 192 px。输出在该次采集的 `fast_foundation_four/`，与原版分开。命令行加 `--no-open` 可跳过 GUI。下面的命令复用已有采集，并在相同输入和一致性阈值下，与原版四路模型交替测速；报告里的 `4` 是原版 batch 4，`fast` 是 Fast batch 4。
+
+```bash
+~/.venvs/seeker-fs/bin/python ~/ros2_ws/src/seeker1/script/run_foundation_four.py "$sample_dir" --fast --compare
+```
+
+本机引擎目录为 `~/.cache/seeker-fast-foundation/20-26-39/`。引擎要求两个形状均为 `(4,3,288,480)` 的 RGB 张量，调用时按 ImageNet 均值、标准差归一化。引擎内的 FP16 策略与本机 TensorRT/GPU 相关。原版入口 `--four-pairs` 使用 PyTorch。
+
+连续演示可双击桌面「Seeker 实时四向点云」，或运行 `~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --live`。TensorRT 引擎和校正映射保持常驻，每次取最新的一张同步原始图推理四个方向。RViz 订阅 `/seeker/fast_live/{left_right,right_bright,bright_bleft,bleft_left}`，固定坐标系为 `imu`。关闭实时 RViz 窗口或在启动终端按 Ctrl+C 可结束演示。
+
+原生深度演示使用 `~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --native-live`。先关闭正在运行的 Fast 实时 RViz，以释放一键程序持有的相机锁。启动器启用四路原生 16UC1 视差，将设备模型的有效视差转换成米制深度，并按 SDK 的针孔虚拟相机坐标重投影到与 Fast 相同的 68° 视场。RViz 订阅 `/seeker/native_live/{left_right,right_bright,bright_bleft,bleft_left}`，点的颜色表示深度。该模式使用同一设备时间戳的四路视差，直接运行在系统 Python 环境。
+
+更换 JetPack 或重建引擎时，本机 Fast 仓库的单文件导出器已支持 `--batch_size`：
+
+```bash
+cd ~/Fast-FoundationStereo
+engine_dir=~/.cache/seeker-fast-foundation/20-26-39
+mkdir -p "$engine_dir"
+~/.venvs/seeker-fs/bin/python scripts/make_single_onnx.py \
+  --model_dir weights/20-26-39/model_best_bp2_serialize.pth --save_path "$engine_dir" \
+  --height 288 --width 480 --batch_size 4 --valid_iters 4 --max_disp 192 --onnx_name b4_480x288_i4_d192
+/usr/src/tensorrt/bin/trtexec --onnx="$engine_dir/b4_480x288_i4_d192.onnx" \
+  --fp16 --skipInference --builderOptimizationLevel=2 --memPoolSize=workspace:3072 \
+  --saveEngine="$engine_dir/b4_480x288_i4_d192.partial.engine" && \
+  mv "$engine_dir/b4_480x288_i4_d192.partial.engine" "$engine_dir/b4_480x288_i4_d192.engine"
+```
+
+测距验收时，把纹理目标平面放在已量好的位置，在 `left.png` 上选取目标内部区域。例如在推理命令末尾添加 `--roi 220 120 30 30 --reference-m 1.0`，即可输出该区域的深度中位数及其相对实测值的有符号误差。参数中的距离应是沿虚拟相机光轴的实测距离；示例数值需按现场替换。
 
 ## 硬件自检
 

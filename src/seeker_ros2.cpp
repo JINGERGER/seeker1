@@ -1,17 +1,19 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <stereo_msgs/msg/disparity_image.hpp>
-#include <image_transport/image_transport.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/cudawarping.hpp>
-#include <cv_bridge/cv_bridge.h>
 #include <nvjpeg.h>
 #include <yaml-cpp/yaml.h>
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <algorithm>
 #include <queue>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
@@ -33,7 +35,6 @@ public:
     nvjpegCreateSimple(&nv_handle_);
     nvjpegJpegStateCreate(nv_handle_, &nv_state_);
     cudaStreamCreate(&cuda_stream_);
-    nv_output_.channel[0] = nullptr;
 
     // ── 参数声明 ───────────────────────────────────────────────────────
     declare_parameter("pub_disparity_img", false);
@@ -48,6 +49,10 @@ public:
     declare_parameter("undistort_scale", 0.5);
     declare_parameter("undistort_fov_scale", 1.5);
     declare_parameter("jpeg_quality", 80);
+    const auto queue_limit = declare_parameter<int>("max_pending_frames", 2);
+    if (queue_limit < 0) throw std::invalid_argument("max_pending_frames must be >= 0");
+    max_pending_frames_ = static_cast<size_t>(queue_limit);
+    profile_frames_ = declare_parameter<bool>("profile_frames", false);
 
     pub_disparity_img_ = get_parameter("pub_disparity_img").as_bool();
     pub_disparity_      = get_parameter("pub_disparity").as_bool();
@@ -156,8 +161,10 @@ public:
     queue_cv_.notify_one();
     if (publish_thread_.joinable()) publish_thread_.join();
 
-    if (nv_output_.channel[0]) cudaFree(nv_output_.channel[0]);
-    for (auto* p : buf_pool_) cudaFree(p);
+    for (const auto& buffer : buf_pool_) {
+      cudaFree(buffer.data);
+      cudaEventDestroy(buffer.ready);
+    }
     nvjpegJpegStateDestroy(nv_state_);
     nvjpegDestroy(nv_handle_);
     cudaStreamDestroy(cuda_stream_);
@@ -259,13 +266,22 @@ private:
   // ── 深度回调 ─────────────────────────────────────��───────────────────
   void onDepth(const event_header_t& eheader, const uint8_t* data, int len) {
     const int depth_camera_number = sdev_.dev_info.depth_camera_number;
+    if ((!pub_disparity_img_ && !pub_disparity_) || depth_camera_number == 0) return;
     const int height = sdev_.dev_info.depth_resolution_height / depth_camera_number;
     const int width  = sdev_.dev_info.depth_resolution_width;
+
+    if (!data || len <= 0 || width <= 0 || height <= 0) return;
+    const size_t step = static_cast<size_t>(width) * sizeof(uint16_t);
+    const size_t plane_bytes = step * height;
+    if (plane_bytes > static_cast<size_t>(len) / depth_camera_number) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Truncated disparity frame: %d bytes", len);
+      return;
+    }
 
     std::vector<cv::Mat> images;
     for (int i = 0; i < depth_camera_number; i++)
       images.emplace_back(height, width, CV_16UC1,
-                          const_cast<uint8_t*>(data) + i * height * width * 2);
+                          const_cast<uint8_t*>(data) + i * plane_bytes);
 
     auto header = std::make_shared<std_msgs::msg::Header>();
     header->stamp = rclcpp::Time(eheader.sec, eheader.nsec);
@@ -273,8 +289,16 @@ private:
     for (size_t i = 0; i < (size_t)depth_camera_number; ++i) {
       if (pub_disparity_img_ && i < depth_pubs_.size()) {
         header->frame_id = "depth" + std::to_string(i);
-        depth_pubs_[i]->publish(
-          *cv_bridge::CvImage(*header, "16UC1", images[i]).toImageMsg());
+        sensor_msgs::msg::Image msg;
+        msg.header = *header;
+        msg.width = width;
+        msg.height = height;
+        msg.encoding = sensor_msgs::image_encodings::TYPE_16UC1;
+        msg.is_bigendian = false;  // Seeker USB disparity samples are little-endian.
+        msg.step = step;
+        const auto* plane = data + i * plane_bytes;
+        msg.data.assign(plane, plane + plane_bytes);
+        depth_pubs_[i]->publish(msg);
       }
     }
 
@@ -325,7 +349,7 @@ private:
     }
     last_mjpeg_time_ = now;
 
-    if (pub_fisheye_raw_) {
+    if (pub_fisheye_raw_ && compressed_image_pub_->get_subscription_count() > 0) {
       auto compressed = std::make_shared<sensor_msgs::msg::CompressedImage>();
       compressed->header.stamp = rclcpp::Time(pheader.sec, pheader.nsec);
       compressed->format = "jpeg";
@@ -333,7 +357,12 @@ private:
       compressed_image_pub_->publish(*compressed);
     }
 
-    if (len < 2 || data[0] != 0xFF || data[1] != 0xD8) return;
+    if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return;
+
+    const auto subscribed = [](const auto& pub) { return pub->get_subscription_count() > 0; };
+    if (std::none_of(rect_compressed_pubs_.begin(), rect_compressed_pubs_.end(), subscribed) &&
+        std::none_of(image_pubs_ros_.begin(), image_pubs_ros_.end(), subscribed))
+      return;
 
     int nComponents = 0;
     nvjpegChromaSubsampling_t subsampling;
@@ -351,50 +380,89 @@ private:
     const int w = widths[0], h = heights[0];
     const size_t needed = (size_t)w * h * 3;
 
-    uint8_t* gpu_buf = nullptr;
+    DecodeBuffer buffer;
     {
       std::lock_guard<std::mutex> lk(pool_mutex_);
-      if (!buf_pool_.empty()) { gpu_buf = buf_pool_.back(); buf_pool_.pop_back(); }
+      if (!buf_pool_.empty()) {
+        buffer = buf_pool_.back();
+        buf_pool_.pop_back();
+      }
     }
-    if (!gpu_buf) cudaMalloc(reinterpret_cast<void**>(&gpu_buf), needed);
 
-    nvjpegImage_t out{};
-    out.channel[0] = gpu_buf;
-    out.pitch[0]   = w * 3;
-
-    if (nvjpegDecode(nv_handle_, nv_state_, data, len,
-                     NVJPEG_OUTPUT_BGRI, &out, cuda_stream_) != NVJPEG_STATUS_SUCCESS) {
-      RCLCPP_WARN(get_logger(), "nvjpegDecode failed");
-      std::lock_guard<std::mutex> lk(pool_mutex_);
-      buf_pool_.push_back(gpu_buf);
+    if (buffer.capacity < needed) {
+      if (buffer.data) cudaFree(buffer.data);
+      if (cudaMalloc(reinterpret_cast<void**>(&buffer.data), needed) != cudaSuccess) {
+        if (buffer.ready) cudaEventDestroy(buffer.ready);
+        RCLCPP_ERROR(get_logger(), "Could not allocate %zu bytes for JPEG decode", needed);
+        return;
+      }
+      buffer.capacity = needed;
+    }
+    if (!buffer.ready && cudaEventCreateWithFlags(&buffer.ready, cudaEventDisableTiming) != cudaSuccess) {
+      cudaFree(buffer.data);
+      RCLCPP_ERROR(get_logger(), "Could not allocate CUDA decode event");
       return;
     }
 
-    cudaEvent_t ev;
-    cudaEventCreate(&ev);
-    cudaEventRecord(ev, cuda_stream_);
+    nvjpegImage_t out{};
+    out.channel[0] = buffer.data;
+    out.pitch[0]   = w * 3;
+    if (nvjpegDecode(nv_handle_, nv_state_, data, len, NVJPEG_OUTPUT_BGRI, &out, cuda_stream_) !=
+        NVJPEG_STATUS_SUCCESS || cudaEventRecord(buffer.ready, cuda_stream_) != cudaSuccess) {
+      RCLCPP_WARN(get_logger(), "Could not submit JPEG decode");
+      cudaStreamSynchronize(cuda_stream_);
+      recycle(buffer);
+      return;
+    }
 
+    DecodeBuffer discarded;
     {
       std::lock_guard<std::mutex> lk(queue_mutex_);
-      decode_queue_.push({pheader, gpu_buf, ev, w, h});
+      if (max_pending_frames_ && decode_queue_.size() >= max_pending_frames_) {
+        discarded = decode_queue_.front().buffer;
+        decode_queue_.pop();
+        ++dropped_frames_;
+      }
+      decode_queue_.push({pheader, buffer, w, h, now, Clock::now()});
+      peak_pending_ = std::max(peak_pending_, decode_queue_.size());
     }
     queue_cv_.notify_one();
+    if (discarded.ready) {
+      // nvJPEG can still be writing a frame that the publisher never dequeued.
+      cudaEventSynchronize(discarded.ready);
+      recycle(discarded);
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                           "Dropped stale camera groups: %zu", dropped_frames_);
+    }
   }
 
   // ── 发布线程：GPU remap → CPU JPEG 编码 → publish ────────────────────
   void publishLoop() {
+    cv::cuda::GpuMat dst_gpu;
+    cv::Mat dst_cpu;
+    size_t published_groups = 0;
     while (true) {
       DecodeTask task;
+      size_t peak, dropped;
       {
         std::unique_lock<std::mutex> lk(queue_mutex_);
         queue_cv_.wait(lk, [this] { return !decode_queue_.empty() || stop_publish_; });
         if (stop_publish_ && decode_queue_.empty()) break;
+        peak = peak_pending_;
+        dropped = dropped_frames_;
         task = decode_queue_.front();
         decode_queue_.pop();
       }
 
-      cudaEventSynchronize(task.event);
-      cudaEventDestroy(task.event);
+      const auto dequeued = Clock::now();
+      if (cudaEventSynchronize(task.buffer.ready) != cudaSuccess) {
+        RCLCPP_ERROR(get_logger(), "Asynchronous JPEG decode failed");
+        cudaFree(task.buffer.data);
+        cudaEventDestroy(task.buffer.ready);
+        continue;
+      }
+      const auto ready = Clock::now();
+      const bool sample = profile_frames_ && (++published_groups % 100 == 0);
 
       const int cam_num = sdev_.dev_info.rgb_camera_number;
       const int cam_h   = task.h / cam_num;
@@ -405,18 +473,17 @@ private:
       for (int i = 0; i < cam_num; i++) {
         // 从大 GPU 缓冲里切出第 i 路（无拷贝）
         cv::cuda::GpuMat src_gpu(cam_h, task.w, CV_8UC3,
-                                  task.gpu_buf + (size_t)i * cam_h * task.w * 3,
+                                  task.buffer.data + (size_t)i * cam_h * task.w * 3,
                                   task.w * 3);
 
-        if (pub_rect_ && i < (int)cam_params_.size() && !cam_params_[i].map_x.empty()) {
+        if (pub_rect_ && i < (int)cam_params_.size() && !cam_params_[i].map_x.empty() &&
+            rect_compressed_pubs_[i]->get_subscription_count() > 0) {
           // GPU remap 去畸变
-          cv::cuda::GpuMat dst_gpu;
           cv::cuda::remap(src_gpu, dst_gpu,
                           cam_params_[i].map_x, cam_params_[i].map_y,
                           cv::INTER_LINEAR, cv::BORDER_REPLICATE);
           // remap 在默认 CUDA 流上执行，同步后 download
 
-          cv::Mat dst_cpu;
           dst_gpu.download(dst_cpu);
 
           std::vector<uchar> jpeg_buf;
@@ -429,10 +496,13 @@ private:
           msg->format = "jpeg";
           msg->data   = std::move(jpeg_buf);
           rect_compressed_pubs_[i]->publish(*msg);
+          if (sample)
+            RCLCPP_INFO(get_logger(), "cam%d callback-to-publish %.1f ms", i, ms(Clock::now() - task.arrived));
         }
 
         // 可选：同时发布原始 raw（调试用）
-        if (pub_fisheye_raw_ && i < (int)image_pubs_ros_.size()) {
+        if (pub_fisheye_raw_ && i < (int)image_pubs_ros_.size() &&
+            image_pubs_ros_[i]->get_subscription_count() > 0) {
           const size_t cam_bytes = (size_t)cam_h * task.w * 3;
           auto img_msg = std::make_shared<sensor_msgs::msg::Image>();
           img_msg->header          = ros_header;
@@ -444,14 +514,18 @@ private:
           img_msg->step            = task.w * 3;
           img_msg->data.resize(cam_bytes);
           cudaMemcpy(img_msg->data.data(),
-                     task.gpu_buf + (size_t)i * cam_bytes,
+                     task.buffer.data + (size_t)i * cam_bytes,
                      cam_bytes, cudaMemcpyDeviceToHost);
           image_pubs_ros_[i]->publish(*img_msg);
         }
       }
 
-      std::lock_guard<std::mutex> lk(pool_mutex_);
-      buf_pool_.push_back(task.gpu_buf);
+      if (sample)
+        RCLCPP_INFO(get_logger(),
+                    "frame sample: submit %.1f ms, queue %.1f ms, GPU wait %.1f ms, peak pending %zu, dropped %zu",
+                    ms(task.queued - task.arrived), ms(dequeued - task.queued),
+                    ms(ready - dequeued), peak, dropped);
+      recycle(task.buffer);
     }
   }
 
@@ -470,7 +544,6 @@ private:
   std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> image_pubs_ros_;
   std::vector<rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr> depth_pubs_;
   std::vector<rclcpp::Publisher<stereo_msgs::msg::DisparityImage>::SharedPtr> disparity_pubs_;
-  std::shared_ptr<image_transport::ImageTransport> it_;
 
   // 设备
   SEEKNS::SEEKER seek_;
@@ -479,25 +552,40 @@ private:
   // nvJPEG
   nvjpegHandle_t    nv_handle_{};
   nvjpegJpegState_t nv_state_{};
-  nvjpegImage_t     nv_output_{};
   cudaStream_t      cuda_stream_{};
 
   // GPU 缓冲池
-  std::vector<uint8_t*> buf_pool_;
+  using Clock = std::chrono::steady_clock;
+  static double ms(Clock::duration elapsed) {
+    return std::chrono::duration<double, std::milli>(elapsed).count();
+  }
+  struct DecodeBuffer {
+    uint8_t* data{};
+    size_t capacity{};
+    cudaEvent_t ready{};
+  };
+  void recycle(DecodeBuffer buffer) {
+    std::lock_guard<std::mutex> lk(pool_mutex_);
+    buf_pool_.push_back(buffer);
+  }
+  std::vector<DecodeBuffer> buf_pool_;
   std::mutex pool_mutex_;
 
   // 异步队列
   struct DecodeTask {
     event_header_t header;
-    uint8_t*       gpu_buf;
-    cudaEvent_t    event;
+    DecodeBuffer   buffer;
     int w, h;
+    Clock::time_point arrived, queued;
   };
   std::queue<DecodeTask>   decode_queue_;
   std::mutex               queue_mutex_;
   std::condition_variable  queue_cv_;
   std::thread              publish_thread_;
   bool                     stop_publish_{false};
+  size_t max_pending_frames_{2};
+  size_t peak_pending_{0}, dropped_frames_{0};
+  bool profile_frames_{false};
 
   // 标定 + 重映射
   std::vector<CamParam> cam_params_;

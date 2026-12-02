@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+import argparse
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Preview a rectified Seeker camera")
+    parser.add_argument("camera", nargs="?", default="left",
+                        choices=("left", "right", "bright", "bleft"))
+    camera = parser.parse_args().camera
+    topic = f"/fisheye_rect/{camera}/image_raw/compressed"
+    title = f"Seeker - {camera}"
+    rclpy.init()
+    node = rclpy.create_node("seeker_preview_" + camera)
+    first_frame = True
+
+    def show(msg):
+        nonlocal first_frame
+        frame = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
+        if frame is not None:
+            cv2.imshow(title, frame)
+            if first_frame:
+                print(f"{topic}  {frame.shape[1]}x{frame.shape[0]}", flush=True)
+                first_frame = False
+
+    node.create_subscription(CompressedImage, topic, show, qos_profile_sensor_data)
+    cv2.namedWindow(title, cv2.WINDOW_NORMAL)
+    try:
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if cv2.waitKey(1) in (27, ord("q")) or cv2.getWindowProperty(title, cv2.WND_PROP_AUTOSIZE) < 0:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cv2.destroyAllWindows()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
