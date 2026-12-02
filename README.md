@@ -1,89 +1,76 @@
-# Orin 分支 — Jetson AGX Orin 平台优化
+# Seeker1 · Jetson AGX Orin / ROS 2 Humble
 
-> **当前分支**：`orin` | 平台：NVIDIA Jetson AGX Orin · L4T 36.x · CUDA 12.x · ROS2 Humble
+`orin` 分支提供四路鱼眼图像、设备原生视差和基于 FoundationStereo 的深度估计。C++ 驱动使用 nvJPEG 解码、CUDA 去畸变，只为已订阅的镜头处理图像。四向点云可以在同一个 RViz 窗口中查看，固定坐标系为 `imu`。
 
-本分支在 ROS2 Humble 支持的基础上，针对 **Jetson AGX Orin** 平台进行了深度 GPU 优化，主要贡献：
+## 编译与相机准备
 
-- ✅ **GPU JPEG 解码**：使用 nvJPEG 替换 CPU `cv::imdecode`，异步解码队列消除回调阻塞
-- ✅ **GPU 去畸变**：将 Python `cv2.remap` 替换为 C++ `cv::cuda::remap`，消除跨进程传输和 Python 节点全部开销
-- ✅ **减少 cudaMemcpy**：GPU → Image 一次拷贝（原来需经过 cv::Mat 中转两次）
-- ✅ **CPU 占用大幅下降**：~75% → **~20%**，帧率从 ~16 Hz 提升至 **~20 Hz**，延迟从 ~1s 降至 **<50ms**
-- ✅ **硬件自检脚本**：`script/seeker_hw_self_check.sh` 一键验收整条 ROS2 管线
-- ✅ **图像去畸变**：实现了 MEI (Mei Unified Omnidirectional) 相机模型的正确去畸变算法
-- ✅ **压缩图像输出**：去畸变后以 JPEG 压缩发布，带宽从 ~18 MB/s 降至 ~1-2 MB/s
-- ✅ **NumPy 2.x 兼容**：移除 cv_bridge 依赖，直接用 numpy 做 ROS↔OpenCV 转换
-- ✅ **视差转深度**：支持将视差图转换为度量深度图，带运行时开关
-- ✅ **最小化默认话题**：所有非必要话题（视差/深度/IMU/原始鱼眼）默认关闭，按需开启
+已验证环境为 Jetson AGX Orin、Ubuntu 22.04 / L4T 36.x、ROS 2 Humble、CUDA 12.6，以及带 `cudawarping` 的 OpenCV 4.10。使用 USB 3 连接相机，检查 `lsusb -d 2207:0000` 和设备访问权限。
 
-### Orin 平台环境要求
-
-- **NVIDIA Jetson AGX Orin**（或同系列）
-- **L4T 36.x**（Ubuntu 22.04）
-- **ROS2 Humble**
-- **CUDA 12.x**（L4T 自带）
-- `sudo apt install libyaml-cpp-dev`
-
-## ROS2 快速开始
+从新工作空间开始：
 
 ```bash
-# 编译
+source /opt/ros/humble/setup.bash
+mkdir -p ~/ros2_ws/src
+git clone --branch orin --single-branch https://github.com/JINGERGER/seeker1.git ~/ros2_ws/src/seeker1
 cd ~/ros2_ws
+sudo apt install libyaml-cpp-dev libusb-1.0-0-dev
 colcon build --packages-select seeker --symlink-install
-
-# 启动（基础模式，默认只输出去畸变压缩图像）
-ros2 launch seeker 1seeker.launch.py
-
-# 自定义视场（推荐 1.5-2.5，越大视野越宽）
-ros2 launch seeker 1seeker.launch.py undistort_fov_scale:=2.0
-
-# 同时发布未压缩原始图像
-ros2 launch seeker 1seeker.launch.py undistort_pub_raw:=true
-
-# 启用所有话题
-ros2 launch seeker 1seeker.launch.py pub_fisheye_raw:=true pub_disparity_img:=true pub_disparity:=true pub_imu:=true
-
-# 运行时启用深度图输出
-ros2 param set /disparity_to_depth enabled true
+source ~/ros2_ws/install/seeker/share/seeker/local_setup.bash
 ```
 
-**参数说明：**
+## 选择演示
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `use_undistort` | `true` | 是否启用去畸变节点 |
-| `undistort_fov_scale` | `1.5` | 视场缩放（>1.0 视野变宽） |
-| `undistort_jpeg_quality` | `80` | 压缩图像 JPEG 质量（1-100） |
-| `undistort_pub_raw` | `false` | 是否同时发布未压缩原始图像 |
-| `pub_fisheye_raw` | `false` | 是否发布原始鱼眼图像和 `/all/compressed` |
-| `pub_disparity_img` | `false` | 是否发布视差原始图像 |
-| `pub_disparity` | `false` | 是否发布视差消息 |
-| `pub_imu` | `false` | 是否发布 IMU 数据 |
-| `use_depth` | `false` | 是否启动时就启用深度图转换 |
-| `max_pending_frames` | `2` | 最多保留的待处理图像组数。满时淘汰最旧的一组，四路共享时间戳。`0` 恢复无上限队列。 |
-| `profile_frames` | `false` | 每处理 100 组输出一次主机端耗时采样、队列峰值和累计淘汰组数。 |
+在仓库根目录运行下表命令。点云启动器自动启动或复用相机驱动，ROS 域默认是 11，可通过 `ROS_DOMAIN_ID` 覆盖。切换模式时先关闭当前实时 RViz，让启动器释放相机。Fast 和原版网络需要先准备模型环境；Fast 还需要在目标 Orin 上构建 TensorRT 引擎。[模型与环境准备](doc/orin/setup.md)
 
-图像话题按订阅处理。只订阅左路时，驱动仅为左路去畸变和编码；订阅其余镜头后会自动开始处理对应图像。
+| 目标 | 命令 | 输出 |
+|---|---|---|
+| 实时查看设备原生深度 | `./script/start_foundation_stereo.sh --native-live` | 四向 RViz 点云，颜色表示深度 |
+| 实时查看 Fast 四向彩色点云，每对 90° | `./script/start_foundation_stereo.sh --live --fov 90` | 四向 RViz 点云，颜色取自鱼眼图像 |
+| 保存一帧 Fast 四向结果 | `./script/start_foundation_stereo.sh --fast` | 四组深度、有效掩码、PLY 点云及总览图 |
+| 用原版 FoundationStereo 做单对或四对对照 | `./script/start_foundation_stereo.sh` 或追加 `--four-pairs` | 单帧深度与点云 |
 
-**默认输出话题（最小模式）：**
-- `/fisheye_rect/{left,right,bright,bleft}/image_raw/compressed` - 去畸变 JPEG 压缩图像 ⭐
+**两个视场参数分别控制不同的画面。** Fast 实时模式的 `--fov` 指每对虚拟双目的水平角度，默认 **68°**。四个相邻方向的中心大约相隔 90°，可用 **90°** 观察扇区边缘。`undistort_fov_scale` 调整驱动发布的单镜头预览；双目模型从同步的原始鱼眼图重新投影。
 
-**可选话题（按需启用）：**
-- `/fisheye_rect/{left,right,bright,bleft}/image_raw` - 去畸变未压缩图像（`undistort_pub_raw:=true`）
-- `/fisheye/{left,right,bright,bleft}/image_raw` - 原始鱼眼图像（`pub_fisheye_raw:=true`）
-- `/{front,right,back,left}/disparity` - 视差消息（`pub_disparity:=true`）
-- `/{front,right,back,left}/disparity/image_raw` - 视差图像（`pub_disparity_img:=true`）
-- `/{front,right,back,left}/depth/image_raw` - 深度图（`use_depth:=true`）
-- `/imu_data_raw` - IMU 数据（`pub_imu:=true`）
+**本机实测供选型参考。** 在同一台 AGX Orin 的黑色沙发场景中，两种模式都输出 480 × 288、68° 的四向视图。原生模式收到约 **10 组/秒**同步点云，Fast 模式约 **1 组/秒**。Fast 在选取的黑色靠背区域保留了更多有效深度。这里统计的是四路都到齐的点云更新率；单路相机帧率和 TensorRT 预热后的纯推理耗时另计。
 
-## Orin 四向实时演示
+## 只看相机图像
 
-在 Jetson 上完成 Seeker 包构建后，原生实时模式可直接用系统 Python、ROS 2 Humble 和 RViz2 运行。神经网络模式的依赖、模型版本及适配步骤见 [Orin 部署说明](doc/orin/setup.md)。使用 Fast 四向实时点云查看每对 90° 的效果：
+在一个终端启动驱动：
 
 ```bash
-~/ros2_ws/src/seeker1/script/start_foundation_stereo.sh --live --fov 90
+source /opt/ros/humble/setup.bash
+source ~/ros2_ws/install/seeker/share/seeker/local_setup.bash
+export ROS_DOMAIN_ID=11
+ros2 launch seeker 1seeker.launch.py
 ```
 
-默认虚拟水平视场为 68°。该参数同时作用于四对双目的重映射表及点云投影内参。单路预览可在已加载工作空间环境的终端运行 `ros2 run seeker seeker-preview left`。
+在第二个终端加载相同环境并查看左路：
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/ros2_ws/install/seeker/share/seeker/local_setup.bash
+export ROS_DOMAIN_ID=11
+ros2 run seeker seeker-preview left
+```
+
+可将 `left` 换成 `right`、`bright` 或 `bleft`；预览窗口按 `q` 关闭。默认 C++ 驱动输出 `/fisheye_rect/{left,right,bright,bleft}/image_raw/compressed`。只订阅一个镜头时，驱动只为该路去畸变和编码。
+
+### 常用启动参数
+
+以下默认值对应 `ros2 launch seeker 1seeker.launch.py`。
+
+| 参数 | 默认值 | 作用 |
+|---|---|---|
+| `undistort_fov_scale` / `undistort_scale` | `1.5` / `0.5` | 预览视场缩放 / 输出尺寸缩放 |
+| `undistort_jpeg_quality` | `80` | 去畸变 JPEG 编码质量 |
+| `pub_fisheye_raw` | `false` | 启用四路 `/fisheye/*/image_raw` 和设备原始 JPEG `/all/compressed` |
+| `pub_disparity_img` | `false` | 启用四个方向的 `16UC1` 原始视差图 `/*/disparity/image_raw` |
+| `pub_disparity` / `use_depth` | `false` / `false` | 发布视差消息 / 启动深度发布。要从启动时输出米制深度图，同时传入 `pub_disparity:=true use_depth:=true` |
+| `pub_imu` | `false` | 启用 `/imu_data_raw` |
+| `use_undistort` | `false` | 启用额外的 Python 去畸变节点；其原始图像输入需 `pub_fisheye_raw:=true` |
+| `undistort_pub_raw` | `false` | Python 去畸变节点发布未压缩的校正图像，需同时启用上一行的节点和输入 |
+| `max_pending_frames` | `2` | 发布线程最多保留的待处理图像组数；队列满时淘汰最旧一组，`0` 表示不限 |
+| `profile_frames` | `false` | 每处理 100 组采样一次耗时、队列峰值和累计淘汰组数 |
 
 ## 在 Orin 上验证 FoundationStereo 单对深度
 
@@ -150,12 +137,12 @@ mkdir -p "$engine_dir"
 ## 硬件自检
 
 ```bash
+source /opt/ros/humble/setup.bash
 cd ~/ros2_ws/src/seeker1
-chmod +x script/seeker_hw_self_check.sh
-./script/seeker_hw_self_check.sh
+bash script/seeker_hw_self_check.sh -- use_undistort:=true pub_fisheye_raw:=true
 ```
 
-脚本会自动检查 USB 识别、节点启动、关键话题是否存在及帧率，最终给出 `PASS/WARN/FAIL` 汇总。详见 [doc/HW_SELF_CHECK.md](./doc/HW_SELF_CHECK.md)。
+该脚本会启动自己的驱动，并检查可选的 Python 去畸变节点，运行前请先关闭正在占用相机的演示。脚本检查 USB 识别、节点、话题和帧率，最终给出 `PASS/WARN/FAIL` 汇总。详见 [doc/HW_SELF_CHECK.md](./doc/HW_SELF_CHECK.md)。
 
 GPU 优化细节参见 [doc/gpu_jpeg_decode_optimization.md](./doc/gpu_jpeg_decode_optimization.md)。
 
@@ -180,7 +167,7 @@ GPU 优化细节参见 [doc/gpu_jpeg_decode_optimization.md](./doc/gpu_jpeg_deco
 
 为Seeker系列摄像头设计的开发套件，支持ROS1 Noetic环境下的多模态数据获取与处理。
 
-## 📦 安装指南
+## ROS 1 Noetic 安装指南
 
 ### 环境要求
 
